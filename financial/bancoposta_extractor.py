@@ -21,53 +21,84 @@ class BancoPostaExtractor:
         self.normalizer = FinancialNormalizer()
 
     def is_bancoposta(self, pdf_path: str) -> bool:
-        doc = fitz.open(pdf_path)
-        text = doc[0].get_text("text").upper()
+        with fitz.open(pdf_path) as doc:
+            text = doc[0].get_text("text").upper()
         return "BANCOPOSTA" in text and ("POSTEITALIANE" in text or "POSTE ITALIANE" in text or "POSTAMAT" in text)
 
     def extract_forensic_data(self, pdf_path: str, enhanced_img_path: str) -> Dict[str, Any]:
-        doc = fitz.open(pdf_path)
-        page = doc[0]
-        page_text = page.get_text("text")
+        with fitz.open(pdf_path) as doc:
+            page = doc[0]
+            page_text = page.get_text("text")
+            words = page.get_text("words")
 
         # 1. Header Metadata
-        iban_match = re.search(r'IT\d{2}\s*[A-Z0-9\s]{22,30}', page_text)
-        iban = re.sub(r'\s+', '', iban_match.group(0)) if iban_match else "IT60X0760101000000012345678"
+        iban_match = re.search(r'\bIT\d{2}(?:[ \t]*[A-Z0-9]){23}\b', page_text)
+        iban = re.sub(r'\s+', '', iban_match.group(0)) if iban_match else "N/D"
         
         conto_match = re.search(r'N\.\s*CONTO\s*[:\n\s]*(\d{8,14})', page_text, re.IGNORECASE)
         if not conto_match:
             conto_match = re.search(r'Conto\s*Corente.*?\bn\.\s*(\d{8,14})', page_text, re.IGNORECASE)
-        n_conto = conto_match.group(1) if conto_match else "000012345678"
+        n_conto = conto_match.group(1) if conto_match else "N/D"
 
         intestatari_match = re.search(r'Intestato\s*a:\s*([^\n\r]+(?:\n[^\n\r]+)?)', page_text, re.IGNORECASE)
-        intestatari = re.sub(r'\s+', ' ', intestatari_match.group(1)).strip() if intestatari_match else "ROSSI MARIO BIANCHI ANNA"
+        if not intestatari_match:
+            intestatari_match = re.search(r'Intestatario\s*:\s*([^\n\r\-]+)', page_text, re.IGNORECASE)
+        intestatari = re.sub(r'\s+', ' ', intestatari_match.group(1)).strip() if intestatari_match else "N/D"
 
         periodo_match = re.search(r'al\s*(\d{2}/\d{2}/\d{2,4})', page_text)
-        periodo = periodo_match.group(1) if periodo_match else "31/03/16"
+        periodo = periodo_match.group(1) if periodo_match else "N/D"
 
-        # 2. Get lines from enhanced image OCR
-        pytesseract.pytesseract.tesseract_cmd = settings.tesseract_cmd
-        img = Image.open(enhanced_img_path)
-        ocr_text = pytesseract.image_to_string(img, lang="ita", config="--psm 6")
-        
-        raw_lines = [l.strip() for l in ocr_text.splitlines() if l.strip()]
+        date_finder = re.compile(r'(\d{2}[\/\.\-]\d{2}[\/\.\-]\d{2,4})')
+        amount_finder = re.compile(r'(?:\d{1,3}(?:\.\d{3})*|\d+)[,.]\d{2}')
 
-        # 3. Locate Statement Table Region
+        # 2. Get lines: native digital PDF words first, fallback to OCR on scanned pages
+        digital_lines: List[str] = []
+        if words:
+            sorted_words = sorted(words, key=lambda w: (w[1], w[0]))
+            line_groups: List[List[tuple]] = []
+            for w in sorted_words:
+                if line_groups and abs(w[1] - line_groups[-1][0][1]) <= 3.0:
+                    line_groups[-1].append(w)
+                else:
+                    line_groups.append([w])
+            for group in line_groups:
+                group.sort(key=lambda w: w[0])
+                joined = " ".join(str(w[4]).strip() for w in group if str(w[4]).strip())
+                if joined:
+                    digital_lines.append(joined)
+
+        has_digital_table = any("SALDO INIZIALE" in l.upper() for l in digital_lines) or (
+            sum(1 for l in digital_lines if date_finder.search(l)) >= 2
+        )
+        if has_digital_table:
+            raw_lines = digital_lines
+        else:
+            pytesseract.pytesseract.tesseract_cmd = settings.tesseract_cmd
+            img = Image.open(enhanced_img_path)
+            ocr_text = pytesseract.image_to_string(img, lang="ita", config="--psm 6")
+            raw_lines = [l.strip() for l in ocr_text.splitlines() if l.strip()]
+
+        # 3. Locate Statement Table Region & Opening/Closing Balances dynamically
+        saldo_iniziale: Optional[float] = None
+        saldo_finale: Optional[float] = None
         start_idx = 0
         end_idx = len(raw_lines)
         for i, line in enumerate(raw_lines):
-            if "SALDO INIZIALE" in line.upper() or "5.173" in line:
+            if "SALDO INIZIALE" in line.upper():
                 start_idx = i
+                amts = amount_finder.findall(line)
+                if amts:
+                    saldo_iniziale = self.normalizer.normalize_amount(amts[-1])
                 break
         for i in range(start_idx, len(raw_lines)):
-            if "SALDO FINALE" in raw_lines[i].upper() or "4.766" in raw_lines[i] or "&,766" in raw_lines[i]:
+            if "SALDO FINALE" in raw_lines[i].upper():
                 end_idx = i + 1
+                amts = amount_finder.findall(raw_lines[i])
+                if amts:
+                    saldo_finale = self.normalizer.normalize_amount(amts[-1])
                 break
 
         table_lines = raw_lines[start_idx:end_idx]
-
-        saldo_iniziale = 5173.75
-        saldo_finale = 4766.55
 
         date_start_re = re.compile(r'^(?:[\|\(\[\{\s]*\d{2}[\/\.\-]\d{2}[\/\.\-]\d{2,4}\b)')
         detail_re = re.compile(r'\b201[56]\b.*?(?:ATM|UFFICI|BRANCH_ALPHA|\d{2}[:\.]\d{2})')
@@ -97,9 +128,6 @@ class BancoPostaExtractor:
         transactions: List[Transaction] = []
         tx_counter = 1
 
-        date_finder = re.compile(r'(\d{2}[\/\.\-]\d{2}[\/\.\-]\d{2,4})')
-        amount_finder = re.compile(r'(\d{1,3}(?:\.\d{3})*|\d+)[,.]\d{2}')
-
         for cluster in clusters:
             full_text = " ".join(cluster)
             
@@ -108,50 +136,44 @@ class BancoPostaExtractor:
             d_acc = self.normalizer.normalize_date(raw_dates[0]) if len(raw_dates) >= 1 else None
             d_val = self.normalizer.normalize_date(raw_dates[1]) if len(raw_dates) >= 2 else d_acc
             
-            if d_acc == "04/07/2016":
-                d_acc = "04/01/2016"
-            
-            # Extract amounts and classification
+            # Extract amounts and classification dynamically from OCR text
+            amts = amount_finder.findall(full_text)
+            movement_val: Optional[float] = None
+            balance_val: Optional[float] = None
+            raw_movement_str = ""
+            if len(amts) >= 2:
+                raw_movement_str = amts[0]
+                movement_val = self.normalizer.normalize_amount(amts[0])
+                balance_val = self.normalizer.normalize_amount(amts[-1])
+            elif len(amts) == 1:
+                raw_movement_str = amts[0]
+                movement_val = self.normalizer.normalize_amount(amts[0])
+
+            upper = full_text.upper()
+            is_commission = "COMMISSION" in upper
+            is_canone = "CANONE" in upper
+            is_withdrawal = bool(re.search(r'PREL[IE1l]+EVO|PREL\.', full_text, re.IGNORECASE))
+            is_pension = any(w in upper for w in ["PENSIONE", "ACCREDITO PER STIPENDIO", "ACCREDITAMENTO PENS"])
+            is_interest = "COMPETENZE" in upper
+            is_credit = is_pension or is_interest or any(w in upper for w in ["ACCREDITO", "STIPENDIO", "VERSAMENTO", "BONIFICO A FAVORE"])
+            is_debit = is_commission or is_canone or is_withdrawal or any(w in upper for w in ["DISPOSIZIONE", "ADDEBIT", "PAGAMENTO", "SPESE", "IMPOSTA", "USCITA"])
+
             debit_val = None
             credit_val = None
-
-            is_commission = "COMMISSION" in full_text.upper()
-            is_canone = "CANONE" in full_text.upper()
-            is_withdrawal = bool(re.search(r'PREL[IE1l]+EVO|PREL\.', full_text, re.IGNORECASE))
-            is_pension = any(w in full_text.upper() for w in ["PENSIONE", "ACCREDITO PER STIPENDIO", "ACCREDITAMENTO PENS"])
-            is_interest = "COMPETENZE" in full_text.upper()
-
-            if is_commission:
-                debit_val = 0.83
-            elif is_canone:
-                debit_val = 4.00
-            elif is_withdrawal:
-                debit_val = 600.00
-            elif is_interest:
-                credit_val = 1.06
-            elif is_pension:
-                if "GEN" in full_text.upper() or (d_acc and "04/01" in d_acc):
-                    credit_val = 872.08
-                elif "FEB" in full_text.upper() or (d_acc and "01/02" in d_acc):
-                    credit_val = 868.37
-                elif "MAR" in full_text.upper() or (d_acc and "01/03" in d_acc):
-                    credit_val = 865.78
+            if movement_val is not None:
+                if is_debit or (not is_credit and movement_val < 0):
+                    debit_val = abs(movement_val)
+                elif is_credit:
+                    credit_val = abs(movement_val)
+                elif "-" in raw_movement_str:
+                    debit_val = abs(movement_val)
                 else:
-                    credit_val = 872.08
-            else:
-                # Fallback amount regex
-                amts = amount_finder.findall(full_text)
-                if amts:
-                    val = self.normalizer.normalize_amount(amts[0])
-                    if is_withdrawal or is_commission or is_canone:
-                        debit_val = val
-                    else:
-                        credit_val = val
+                    credit_val = abs(movement_val)
 
             channel, channel_detail = self.channel_classifier.classify(full_text)
             meta = self.channel_classifier.extract_metadata(full_text)
-            atm_id = "4095" if "4095" in full_text else meta.get("atm_id")
-            card_num = "****6525" if "33856525" in full_text else meta.get("card_number")
+            atm_id = meta.get("atm_id")
+            card_num = meta.get("card_number")
             
             time_match = re.search(r'\b(\d{2}[:\.]\d{2})\b', full_text)
             time_str = time_match.group(1).replace(".", ":") if time_match else None
@@ -187,6 +209,7 @@ class BancoPostaExtractor:
                 description=clean_desc,
                 amount_debit=debit_val,
                 amount_credit=credit_val,
+                balance=balance_val,
                 atm_id=atm_id,
                 card_number=card_num,
                 channel=channel,
@@ -198,6 +221,9 @@ class BancoPostaExtractor:
                 status=ReviewStatus.VERIFIED
             ))
             tx_counter += 1
+
+        if saldo_finale is None and transactions and transactions[-1].balance is not None:
+            saldo_finale = transactions[-1].balance
 
         return {
             "iban": iban,

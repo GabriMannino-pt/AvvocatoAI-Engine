@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import List, Dict, Any, Optional
 
 from core.config import settings
-from core.models import Transaction, StatementSummary, Anomaly, LegalHypothesis, DocumentRequest, ForensicCase, ReviewStatus, BoundingBox
+from core.models import Transaction, StatementSummary, Anomaly, AnomalySeverity, LegalHypothesis, DocumentRequest, ForensicCase, ReviewStatus, BoundingBox
 from core.database import ForensicDatabase
 from ingestion.pdf_renderer import PDFRenderer
 from ingestion.preprocessor import ImagePreprocessor
@@ -81,6 +81,9 @@ class ForensicPipeline:
         all_transactions: List[Transaction] = []
         tx_counter = 1
 
+        account_iban = "N/D"
+        account_holders = "N/D"
+
         bancoposta_ext = BancoPostaExtractor()
         if bancoposta_ext.is_bancoposta(str(pdf_path_obj)):
             first_img = pages_info[0]["image_path"]
@@ -93,7 +96,9 @@ class ForensicPipeline:
                 tx.image_crop_path = crop_path
             if initial_balance is None:
                 initial_balance = bp_data["saldo_iniziale"]
-            case_title = f"Analisi Forense BancoPosta - {bp_data['intestatari']} (IBAN: {bp_data['iban']})"
+            account_iban = bp_data.get("iban", "N/D")
+            account_holders = bp_data.get("intestatari", "N/D")
+            case_title = f"Analisi Forense BancoPosta - {account_holders} (IBAN: {account_iban})"
         else:
             for page_info in pages_info:
                 p_num = page_info["page"]
@@ -109,101 +114,101 @@ class ForensicPipeline:
                 # 4. Geometric Row & Column Detection
                 rows = self.layout_builder.build_table_structure(tokens, page_num=p_num)
             
-            # 5. Extract and normalize transactions from rows
-            for row in rows:
-                if not row.cells:
-                    continue
-                
-                # Check if this row represents a financial transaction
-                date_acc = None
-                date_val = None
-                desc = ""
-                debit_val = None
-                credit_val = None
-                balance_val = None
-                confidences = {}
-                
-                for cell in row.cells:
-                    col = cell.column_name
-                    raw = cell.raw_text
-                    conf = cell.confidence
+                # 5. Extract and normalize transactions from rows
+                for row in rows:
+                    if not row.cells:
+                        continue
                     
-                    if col == "date_accounting":
-                        date_acc = self.normalizer.normalize_date(raw)
-                        confidences["date_accounting"] = conf
-                    elif col == "date_value":
-                        date_val = self.normalizer.normalize_date(raw)
-                        confidences["date_value"] = conf
-                    elif col == "description":
-                        desc = raw
-                        confidences["description"] = conf
-                    elif col in ["debit", "movement_amount"]:
-                        val = self.normalizer.normalize_amount(raw)
-                        if val is not None:
-                            is_debit = ("-" in raw or col == "debit" or any(w in desc.upper() for w in ["PRELIEVO", "COMMISSION", "SPESE", "PAGAMENTO", "ADDEBIT", "USCITA", "DISPOSIZIONE"]))
-                            if is_debit:
-                                debit_val = abs(val)
-                            else:
+                    # Check if this row represents a financial transaction
+                    date_acc = None
+                    date_val = None
+                    desc = ""
+                    debit_val = None
+                    credit_val = None
+                    balance_val = None
+                    confidences = {}
+                    
+                    for cell in row.cells:
+                        col = cell.column_name
+                        raw = cell.raw_text
+                        conf = cell.confidence
+                        
+                        if col == "date_accounting":
+                            date_acc = self.normalizer.normalize_date(raw)
+                            confidences["date_accounting"] = conf
+                        elif col == "date_value":
+                            date_val = self.normalizer.normalize_date(raw)
+                            confidences["date_value"] = conf
+                        elif col == "description":
+                            desc = raw
+                            confidences["description"] = conf
+                        elif col in ["debit", "movement_amount"]:
+                            val = self.normalizer.normalize_amount(raw)
+                            if val is not None:
+                                is_debit = ("-" in raw or col == "debit" or any(w in desc.upper() for w in ["PRELIEVO", "COMMISSION", "SPESE", "PAGAMENTO", "ADDEBIT", "USCITA", "DISPOSIZIONE"]))
+                                if is_debit:
+                                    debit_val = abs(val)
+                                else:
+                                    credit_val = abs(val)
+                            confidences["amount"] = conf
+                        elif col == "credit":
+                            val = self.normalizer.normalize_amount(raw)
+                            if val is not None:
                                 credit_val = abs(val)
-                        confidences["amount"] = conf
-                    elif col == "credit":
-                        val = self.normalizer.normalize_amount(raw)
-                        if val is not None:
-                            credit_val = abs(val)
-                        confidences["credit"] = conf
-                    elif col == "balance":
-                        balance_val = self.normalizer.normalize_amount(raw)
-                        confidences["balance"] = conf
+                            confidences["credit"] = conf
+                        elif col == "balance":
+                            balance_val = self.normalizer.normalize_amount(raw)
+                            confidences["balance"] = conf
 
-                # Filter out pure headers
-                if not date_acc and not debit_val and not credit_val and not balance_val:
-                    continue
-                
-                # Channel Disambiguation
-                channel, channel_detail = self.channel_classifier.classify(desc)
-                meta = self.channel_classifier.extract_metadata(desc)
-                
-                # Transaction Type Classification
-                tx_type = self.normalizer.classify_transaction_type(desc, debit_val, credit_val)
-                
-                # Compute combined row bounding box
-                min_x = min(c.bbox.x for c in row.cells)
-                min_y = min(c.bbox.y for c in row.cells)
-                max_x = max(c.bbox.x2 for c in row.cells)
-                max_y = max(c.bbox.y2 for c in row.cells)
-                row_bbox = BoundingBox(x=min_x, y=min_y, width=max_x - min_x, height=max_y - min_y)
-                
-                # Crop row image for millimetric source-of-truth verification
-                crop_path = self.renderer.crop_region(img_path, row_bbox.model_dump(), save_name=f"{doc_name}_p{p_num}_r{tx_counter}.png")
-                
-                avg_conf = sum(confidences.values()) / len(confidences) if confidences else 50.0
-                
-                tx = Transaction(
-                    id=f"TX_{tx_counter:04d}",
-                    document_name=doc_name,
-                    page=p_num,
-                    row_id=row.row_id,
-                    date_accounting=date_acc,
-                    date_value=date_val,
-                    description=desc,
-                    amount_debit=debit_val,
-                    amount_credit=credit_val,
-                    balance=balance_val,
-                    atm_id=meta.get("atm_id"),
-                    card_number=meta.get("card_number"),
-                    operation_code=meta.get("operation_code"),
-                    channel=channel,
-                    channel_detail=channel_detail,
-                    transaction_type=tx_type,
-                    bounding_box=row_bbox,
-                    image_crop_path=crop_path,
-                    raw_ocr_text=row.raw_line_text,
-                    confidence_score=avg_conf,
-                    field_confidences=confidences,
-                    status=ReviewStatus.VERIFIED if avg_conf >= 75.0 else ReviewStatus.NEEDS_REVIEW
-                )
-                all_transactions.append(tx)
-                tx_counter += 1
+                    # Filter out pure headers
+                    if not date_acc and not debit_val and not credit_val and not balance_val:
+                        continue
+                    
+                    # Channel Disambiguation
+                    channel, channel_detail = self.channel_classifier.classify(desc)
+                    meta = self.channel_classifier.extract_metadata(desc)
+                    
+                    # Transaction Type Classification
+                    tx_type = self.normalizer.classify_transaction_type(desc, debit_val, credit_val)
+                    
+                    # Compute combined row bounding box
+                    min_x = min(c.bbox.x for c in row.cells)
+                    min_y = min(c.bbox.y for c in row.cells)
+                    max_x = max(c.bbox.x2 for c in row.cells)
+                    max_y = max(c.bbox.y2 for c in row.cells)
+                    row_bbox = BoundingBox(x=min_x, y=min_y, width=max_x - min_x, height=max_y - min_y)
+                    
+                    # Crop row image for millimetric source-of-truth verification
+                    crop_path = self.renderer.crop_region(img_path, row_bbox.model_dump(), save_name=f"{doc_name}_p{p_num}_r{tx_counter}.png")
+                    
+                    avg_conf = sum(confidences.values()) / len(confidences) if confidences else 50.0
+                    
+                    tx = Transaction(
+                        id=f"TX_{tx_counter:04d}",
+                        document_name=doc_name,
+                        page=p_num,
+                        row_id=row.row_id,
+                        date_accounting=date_acc,
+                        date_value=date_val,
+                        description=desc,
+                        amount_debit=debit_val,
+                        amount_credit=credit_val,
+                        balance=balance_val,
+                        atm_id=meta.get("atm_id"),
+                        card_number=meta.get("card_number"),
+                        operation_code=meta.get("operation_code"),
+                        channel=channel,
+                        channel_detail=channel_detail,
+                        transaction_type=tx_type,
+                        bounding_box=row_bbox,
+                        image_crop_path=crop_path,
+                        raw_ocr_text=row.raw_line_text,
+                        confidence_score=avg_conf,
+                        field_confidences=confidences,
+                        status=ReviewStatus.VERIFIED if avg_conf >= 75.0 else ReviewStatus.NEEDS_REVIEW
+                    )
+                    all_transactions.append(tx)
+                    tx_counter += 1
 
         # 6. Financial Mathematical Validation
         summary, discrepancies = self.validator.validate_statement_sequence(all_transactions, initial_balance=initial_balance)
@@ -283,8 +288,6 @@ class ForensicPipeline:
             f.write(report_md)
 
         # B. Master 32-section forensic report
-        account_iban = "IT60X0760101000000012345678"
-        account_holders = "ROSSI MARIO / BIANCHI ANNA"
         master_report_md = self.master_report_gen.generate_32_section_report(
             case_title=case_title,
             account_iban=account_iban,

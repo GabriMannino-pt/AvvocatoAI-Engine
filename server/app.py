@@ -57,7 +57,7 @@ def serve_index():
     return FileResponse(str(STATIC_DIR / "index.html"))
 
 @app.post("/api/upload")
-async def upload_document(
+def upload_document(
     file: UploadFile = File(...),
     initial_balance: Optional[float] = Form(None),
     authorized_spending: Optional[float] = Form(None)
